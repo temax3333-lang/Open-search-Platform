@@ -39,6 +39,8 @@ Support staff don't write queries. The app translates:
 ## Repository layout
 
 ```
+examples/mini-observability-stack/   ← runnable demo: docker compose up →
+                                        working log search UI (try this first!)
 app.py                  the search application (single file, stdlib only)
 scripts/                ops scripts: smoke-test, health check, ISM archive,
                         Data Prepper pipeline template, Redis ACL, weekly status
@@ -66,6 +68,19 @@ Observability_Search_App.md  UI internals
 - **Ops discipline** — timestamped `app.py.before-*` backups before every
   deploy, smoke test (`scripts/smoke-test.sh`) gates every release,
   all changes logged in `*_Changes_Log.md`
+
+## Try it in 2 minutes
+
+Don't want to read 8k lines first? The [`examples/mini-observability-stack`](examples/mini-observability-stack/)
+folder is a self-contained version of the same idea — OpenSearch + a
+zero-dependency Python ingest/search UI — that runs with one command:
+
+```bash
+cd examples/mini-observability-stack
+docker compose up -d --build
+python3 scripts/seed.py     # loads demo data
+# open http://localhost:8080
+```
 
 ## Deploy
 
