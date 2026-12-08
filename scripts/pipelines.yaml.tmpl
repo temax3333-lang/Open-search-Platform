@@ -1,0 +1,197 @@
+log-pipeline:
+  workers: 2
+  source:
+    http:
+      port: 2021
+      ssl: false
+  buffer:
+    bounded_blocking:
+      buffer_size: 10240
+      batch_size: 160
+  sink:
+  - opensearch:
+      hosts:
+      - https://192.0.2.10:8113
+      index_type: custom
+      index: prod-app-logs-%{yyyy.MM.dd}
+      username: dp_writer
+      password: ${DP_WRITER_PASS}
+      cert: /opt/data-prepper/config/certs/root-ca.pem
+      insecure: false
+  processor:
+  # NOTE: serviceName is normally already set upstream - fluent-bit enrich-prod.lua
+  # sets record.serviceName = container_name and strips kubernetes.labels before
+  # events reach :2021. These rules are a fallback for direct/non-fluent-bit ingest
+  # only; they never fire on the main path.
+  - add_entries:
+      entries:
+      - key: serviceName
+        value_expression: '"/kubernetes/labels/observability-service"'
+        add_when: /serviceName == null and ("/kubernetes/labels/observability-service"
+          != null)
+      - key: serviceName
+        value_expression: /kubernetes/labels/app
+        add_when: /serviceName == null and ("/kubernetes/labels/observability-service"
+          == null and /kubernetes/labels/app != null)
+      - key: serviceName
+        value_expression: /kubernetes/container_name
+        add_when: /serviceName == null and ("/kubernetes/labels/observability-service"
+          == null and /kubernetes/labels/app == null and /kubernetes/container_name
+          != null)
+  - grok:
+      pattern_definitions:
+        TRACE_ID: '[0-9a-fA-F]{32}'
+        SPAN_ID: '[0-9a-fA-F]{16}'
+        KLOG_LEVEL: '[IWEF]'
+      match:
+        message:
+        - (?s).*\[trace=%{TRACE_ID:traceId}\s+span=%{SPAN_ID:spanId}\].*
+        - (?s).*traceId=%{TRACE_ID:traceId}[,\s]+spanId=%{SPAN_ID:spanId}.*
+        - (?s)^%{TIMESTAMP_ISO8601:appTimestamp}\s+\[%{DATA:thread}\]\s+%{LOGLEVEL:level}\s+\[trace=%{TRACE_ID:traceId}\s+span=%{SPAN_ID:spanId}\]\s+%{NOTSPACE:logger}\s+-\s+%{GREEDYDATA:message}$
+        - (?s)^%{TIMESTAMP_ISO8601:appTimestamp}\s+%{LOGLEVEL:level}\s+%{NUMBER:pid}\s+---\s+\[%{DATA:thread}\]\s+%{NOTSPACE:logger}\s+:\s+%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601:appTimestamp} level=%{LOGLEVEL:level}\s+service=.*?
+          traceId=%{TRACE_ID:traceId} spanId=%{SPAN_ID:spanId} .*? msg=%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601:appTimestamp} level=%{LOGLEVEL:level}\s+service=.*?
+          traceId= spanId= .*? msg=%{GREEDYDATA:message}$
+        - ^%{KLOG_LEVEL:klogLevel}[0-9]{4}\s+%{TIME}\s+%{NUMBER:klogPid}\s+%{NOTSPACE:logger}\]\s+%{GREEDYDATA:message}$
+        - ^\[%{YEAR}/%{MONTHNUM}/%{MONTHDAY}\s+%{TIME}\]\s+\[\s*%{WORD:fluentLevel}\]\s+\[%{DATA:logger}\]\s+%{GREEDYDATA:message}$
+        - ^time="%{TIMESTAMP_ISO8601:appTimestamp}"\s+level=%{WORD:logfmtLevel}\s+msg="%{DATA:message}"(?:\s+func=%{NOTSPACE:function})?(?:\s+file="%{DATA:sourceFile}")?.*$
+        - ^%{TIMESTAMP_ISO8601:appTimestamp}\s+%{LOGLEVEL:level}\s+\[traceId=%{TRACE_ID:traceId},spanId=%{SPAN_ID:spanId}\].*?\s:\s%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601:appTimestamp}\s+%{LOGLEVEL:level}\s+\[traceId=,spanId=\].*?\s:\s%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601:appTimestamp}\s+%{LOGLEVEL:level}\s+\[traceId:%{TRACE_ID:traceId},\s*spanId:%{SPAN_ID:spanId}\].*?\s:\s%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601:appTimestamp}\s+%{LOGLEVEL:level}\s+\[traceId:,spanId:\].*?\s:\s%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601:appTimestamp}\s+%{LOGLEVEL:level}\s+.*?\s:\s%{GREEDYDATA:message}$
+        - (?s)^%{TIMESTAMP_ISO8601}\s+\[%{DATA:thread}\]\s+%{LOGLEVEL:level}\s+%{NOTSPACE:logger}\s+-\s+%{GREEDYDATA:message}$
+        - (?s)^%{TIMESTAMP_ISO8601}\s+%{LOGLEVEL:level}\s+%{NOTSPACE:logger}\s+\[\]\s+-\s+%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601}\s+\[%{LOGLEVEL:level}\]\[%{NUMBER:pid}\]\s+%{NOTSPACE:logger}\s+%{NUMBER:sourceLine}:\s+%{GREEDYDATA:message}$
+        - ^%{TIMESTAMP_ISO8601}\s+\|\s+%{LOGLEVEL:level}\s+\|\s+%{DATA:cbsService}\s+\|\s+%{DATA:logger}\s+\|\s+%{GREEDYDATA:message}$
+        - ^%{YEAR}/%{MONTHNUM}/%{MONTHDAY}\s+%{TIME}\s+\[%{LOGLEVEL:level}\]\s+%{GREEDYDATA:message}$
+        - (?s)^%{TIMESTAMP_ISO8601}\s+%{LOGLEVEL:level}\s+%{GREEDYDATA:message}$
+        - .*\[traceId=%{TRACE_ID:traceId},spanId=%{SPAN_ID:spanId}\].*
+        - .*\[traceId:%{TRACE_ID:traceId},\s*spanId:%{SPAN_ID:spanId}\].*
+      grok_when: /message typeof string
+      break_on_match: true
+  - add_entries:
+      entries:
+      - key: level
+        value: INFO
+        add_when: /level == null and /klogLevel == "I"
+      - key: level
+        value: WARN
+        add_when: /level == null and /klogLevel == "W"
+      - key: level
+        value: ERROR
+        add_when: /level == null and /klogLevel == "E"
+      - key: level
+        value: FATAL
+        add_when: /level == null and /klogLevel == "F"
+      - key: level
+        value: INFO
+        add_when: /level == null and /fluentLevel == "info"
+      - key: level
+        value: WARN
+        add_when: /level == null and (/fluentLevel == "warn" or /fluentLevel == "warning")
+      - key: level
+        value: ERROR
+        add_when: /level == null and /fluentLevel == "error"
+      - key: level
+        value: DEBUG
+        add_when: /level == null and /fluentLevel == "debug"
+      - key: level
+        value: TRACE
+        add_when: /level == null and /fluentLevel == "trace"
+      - key: level
+        value: INFO
+        add_when: /level == null and /logfmtLevel == "info"
+      - key: level
+        value: WARN
+        add_when: /level == null and (/logfmtLevel == "warn" or /logfmtLevel == "warning")
+      - key: level
+        value: ERROR
+        add_when: /level == null and /logfmtLevel == "error"
+      - key: level
+        value: DEBUG
+        add_when: /level == null and /logfmtLevel == "debug"
+      - key: level
+        value: FATAL
+        add_when: /level == null and /logfmtLevel == "fatal"
+  - delete_entries:
+      with_keys:
+      - appTimestamp
+  - grok:
+      match:
+        message:
+        - "^Phone %{NUMBER:correlation.msisdn} \u2192 allowed = %{WORD:phoneAllowed}$"
+      grok_when: /message typeof string
+  - add_entries:
+      entries:
+      - key: message
+        value_expression: /msg
+        add_when: /message == null and /msg != null
+      - key: message
+        value_expression: /body
+        add_when: /message == null and /body != null
+      - key: message
+        value_expression: /log
+        add_when: /message == null and /log != null
+trace-entry-pipeline:
+  source:
+    otel_trace_source:
+      port: 21890
+      ssl: false
+  buffer:
+    bounded_blocking:
+      buffer_size: 10240
+      batch_size: 160
+  sink:
+  - pipeline:
+      name: trace-raw-pipeline
+  - pipeline:
+      name: service-map-pipeline
+trace-raw-pipeline:
+  source:
+    pipeline:
+      name: trace-entry-pipeline
+  processor:
+  - otel_traces: null
+  sink:
+  - opensearch:
+      hosts:
+      - https://192.0.2.10:8113
+      index_type: trace-analytics-raw
+      username: dp_writer
+      password: ${DP_WRITER_PASS}
+      cert: /opt/data-prepper/config/certs/root-ca.pem
+      insecure: false
+service-map-pipeline:
+  delay: '100'
+  source:
+    pipeline:
+      name: trace-entry-pipeline
+  buffer:
+    bounded_blocking:
+      buffer_size: 10240
+      batch_size: 160
+  processor:
+  - otel_apm_service_map:
+      window_duration: 60s
+      db_path: /opt/data-prepper/data/otel-apm-service-map/
+  route:
+  - otel_apm_service_map_route: getEventType() == "SERVICE_MAP"
+  - service_processed_metrics: getEventType() == "METRIC"
+  sink:
+  - opensearch:
+      hosts:
+      - https://192.0.2.10:8113
+      index_type: otel-v2-apm-service-map
+      routes:
+      - otel_apm_service_map_route
+      username: dp_writer
+      password: ${DP_WRITER_PASS}
+      cert: /opt/data-prepper/config/certs/root-ca.pem
+      insecure: false
+  - prometheus:
+      url: http://192.0.2.10:8183/api/v1/write
+      insecure: true
+      routes:
+      - service_processed_metrics
